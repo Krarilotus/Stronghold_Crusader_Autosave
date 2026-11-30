@@ -6,17 +6,19 @@ and Save dialogs. Works with `Stronghold Crusader.exe` and `Stronghold_Crusader_
 
 ## Features
 
-* **Autosaves** every few minutes into `Autosave_1` .. `Autosave_5`. Each new autosave moves the
-  older ones up one number; whatever would go past the limit is deleted. Single player only
-  (campaign, scenario, skirmish, Crusader trail) and never in the map editor.
+* **Autosaves** every few minutes into `Autosave_1` .. `Autosave_5`. The game writes a fresh
+  save first. An incomplete write leaves the numbered files in place. If a rename fails after
+  writing, Autosave restores the numbering where possible and leaves recovery files.
+  Game autosaves run in single-player sessions. It pauses while Recorder
+  is recording, playing or changing worlds.
   The clock only runs while you actually play - a paused game, an open menu, an inactive game
   window or being outside a game does not count.
 * **Controls in the Save dialog**: a box for the interval that shows `5 min` and takes the number
   typed into it, and a button that switches autosaving on and off.
 * **Delete** (red cross) moves the selected save or map into a `staged for deletion` folder next
   to it, with the date and time it was deleted in front of its name. Staged files are deleted for
-  good at the next game start once they are old enough (default 7 days, 0 = delete immediately).
-  Files Windows refuses to delete stay there for you to remove.
+  good at the next game start once they are older than the configured number of days (default 0
+  = never). Files Windows refuses to delete stay there for you to remove.
 * **Restore** (arrow) brings the most recently deleted file back, then the one before it, and so
   on. A name that is taken in the meantime becomes `... (restored)`.
 * **Open folder** opens the save or map folder in Explorer with the selected file highlighted.
@@ -39,10 +41,15 @@ the version from `definition.yml`), then enable **Autosave** in the UCP3 GUI.
 
 ## Settings
 
-In the UCP3 GUI: how many autosaves to keep (1-5), whether maps are autosaved in the editor, and
-how many days deleted files are kept.
+In the UCP3 GUI, choose whether timed autosaving starts on, how many saves to keep (1–5),
+whether to autosave named editor maps, and how many days to keep deleted files (0 keeps them).
+Enable Save and Load dialog controls to use the in-game controls with timed autosaving, editor
+autosaving, and timed deletion all off.
 
-The interval, the on/off state and the autosave name live in `ucp/autosave-settings.txt`:
+The interval, the on/off state and the autosave name live in `settings.txt` in the module's UCP
+user data folder (`ucp/userdata/autosave/` in the game's user folder). The Save dialog writes it;
+once it exists, its on/off state overrides the GUI default when the module starts. An older `ucp/autosave-settings.txt`
+in the game folder is taken over on first start.
 
 ```
 enabled = true

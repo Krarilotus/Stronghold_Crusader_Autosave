@@ -1,0 +1,14 @@
+autosave_group: Autoguardados
+editor_maps: Autoguardar mapas del editor con nombre
+editor_maps_tooltip: Guarda el mapa una vez para darle nombre. Una copia de recuperación permanece junto a él hasta que vuelvas a guardar el original.
+delete_after_days: Retención de archivos descartados (días)
+delete_after_days_tooltip: Los archivos descartados caducan tras estos días. Elige 0 para conservarlos hasta que los restaures o elimines.
+delete_group: Partidas y mapas eliminados
+enabled: Activar autoguardado al instalar por primera vez
+qol: Comodidad de juego
+versions: Autoguardados de partida a conservar
+tags.interface: Interfaz
+tags.tools: Herramientas
+versions_help: En una partida de un jugador, abre Guardar para activar o desactivar el autoguardado y ajustar los minutos entre guardados.
+dialog_controls: Activar los controles de guardar y cargar
+cat_saves_lobby: Partidas guardadas y sala

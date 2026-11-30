@@ -48,12 +48,12 @@ test eax, eax
 je reset_timer
 jmp on_map
 map_editor:
-cmp dword [screenId], editorPropertiesScreen
-je on_map
-mov ecx, gameCore
-call isInGameScreen
-test eax, eax
+cmp dword [stateEditorEnabled], 0
 je reset_timer
+cmp dword [screenId], mapEditorScreen
+je on_map
+cmp dword [screenId], mapLandscapingScreen
+jne reset_timer
 on_map:
 cmp dword [gamePaused], 0
 jne frame_done
@@ -76,20 +76,26 @@ mov ecx, gameCore
 jmp resumeAddress
 ]]
 
+-- The save command normally selects its format using the active screen.
+templates.mapSaveDispatch = [[
+mov eax, [screenId]
+cmp dword [stateEditorSave], 0
+je original_screen
+mov eax, mapEditorScreen
+original_screen:
+jmp resumeMapSaveDispatch
+]]
+
 -- Saves the game under the autosave name.
 --
--- Lua picks the name first and rotates the older autosaves; it can also call the whole thing
--- off (an unnamed map in the editor, for instance). The game's save command then writes
--- <text slot 2>.sav - .map in the editor - the slot the Save dialog types into, so the
--- player's own text in that slot (and the text handler's focus fields) is put aside, the
--- autosave name written in, the save run, and everything put back.
+-- Preserve the player's text and focus around the native save command.
 templates.autosaveRoutine = [[
 push ebx
 push esi
 push edi
-call prepareAutosave
-cmp dword [stateSkipSave], 0
-jne nothing_to_save
+call beginAutosave
+cmp dword [stateNameLength], 0
+je autosave_done
 mov ebx, textHandler
 mov eax, dword [ebx + textIndex]
 mov dword [snapshot], eax
@@ -119,7 +125,6 @@ mov dword [ebx + nameCursor], eax
 push 0
 call executeSave
 add esp, 4
-call finishAutosave
 mov ebx, textHandler
 cld
 mov esi, nameBackup
@@ -138,7 +143,8 @@ mov eax, dword [snapshot + 8]
 mov dword [ebx + textReturnPressed], eax
 mov eax, dword [snapshot + 12]
 mov dword [ebx + textLock], eax
-nothing_to_save:
+call finishAutosave
+autosave_done:
 pop edi
 pop esi
 pop ebx

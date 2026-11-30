@@ -1,0 +1,14 @@
+autosave_group: Sauvegardes automatiques
+editor_maps: Sauvegarde auto des cartes nommées de l’éditeur
+editor_maps_tooltip: Enregistrez la carte une fois pour la nommer. Une copie de récupération reste à côté jusqu’à ce que vous réenregistriez l’original.
+delete_after_days: Conservation des fichiers écartés (jours)
+delete_after_days_tooltip: Les fichiers écartés expirent après ce nombre de jours. Choisissez 0 pour les conserver jusqu’à leur restauration ou suppression.
+delete_group: Sauvegardes et cartes supprimées
+enabled: Activer la sauvegarde auto à la première installation
+qol: Qualité de vie
+versions: Sauvegardes auto de partie à conserver
+tags.interface: Interface
+tags.tools: Outils
+versions_help: En solo, ouvrez Sauvegarder pour activer ou désactiver la sauvegarde auto et définir l’intervalle en minutes.
+dialog_controls: Activer les commandes des fenêtres de sauvegarde et de chargement
+cat_saves_lobby: Sauvegardes et salon

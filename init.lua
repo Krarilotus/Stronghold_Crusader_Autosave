@@ -29,24 +29,25 @@
 --     into that slot for the duration of the call and the player's text restored after.
 --   * The timer runs in assembly in the main loop, right after the game ticks, so nothing
 --     calls into lua per frame unless the Save dialog is open. It also runs in the map
---     editor, where a named map is autosaved next to itself as "<name>_autosave.map" and
---     that copy is deleted again when the map is saved by hand (a lua detour on the save
---     executor, the function both the dialog's Save button and the save command end in).
+--     editor and writes named copies as "<name>_autosave.map". The native writer's
+--     completion epilogue removes a verified Autosave copy after a manual save.
 --   * The selected file of a dialog is resolved the way its Load / Save button does it
 --     (list order, file name table, the game's path builder). Delete and restore move files
 --     (files.lua) and then run the dialog's own opener again to rebuild the list; the opener
 --     keeps the row selection and scroll position.
 --
--- The interval, the on/off state and the autosave name are remembered in
--- ucp/autosave-settings.txt. How many autosaves to keep and how long deleted files are kept
+-- The interval, the on/off state and the autosave name are remembered in the module's user
+-- data folder as settings.txt. How many autosaves to keep and how long deleted files are kept
 -- are UCP settings.
 
 local templates = require("templates")
 local files = require("files")
+local rotation = require("rotation")
 
-local SETTINGS_FILE = "ucp/autosave-settings.txt"
+local SETTINGS_FILE = "settings.txt"
+local LEGACY_SETTINGS_FILE = "ucp/autosave-settings.txt"
+local EDITOR_COPIES_FILE = "editor-copies.bin"
 
-local DEFAULT_ENABLED = true
 local DEFAULT_MINUTES = 5
 local DEFAULT_SAVE_NAME = "Autosave"
 local MIN_MINUTES = 1
@@ -55,18 +56,18 @@ local MAX_MINUTE_DIGITS = 3
 local MAX_SAVE_NAME_LENGTH = 32 -- what the Save dialog's name box accepts
 local MAX_BASE_NAME_LENGTH = MAX_SAVE_NAME_LENGTH - 2 -- room for "_1" .. "_5"
 
-local DEFAULT_EDITOR_MAPS = true
 local AUTOSAVE_MAP_SUFFIX = "_autosave"
 local MAX_MAP_NAME_LENGTH = 32 -- what the editor's Save dialog accepts
 
 local DEFAULT_VERSIONS = 5
 local MAX_VERSIONS = 5
-local DEFAULT_DELETE_AFTER_DAYS = 7
+local DEFAULT_DELETE_AFTER_DAYS = 0
 local MAX_DELETE_AFTER_DAYS = 3650
 
-local LABEL_ENABLED = "Autosave on"
-local LABEL_DISABLED = "Autosave off"
-local MINUTES_SUFFIX = "min"
+local LABELS = require("messages").english
+local LABEL_ENABLED = LABELS[1]
+local LABEL_DISABLED = LABELS[2]
+local MINUTES_SUFFIX = LABELS[3]
 
 -- Position inside the 700 x 397 Save dialog. The Save and Back buttons are at x 50, width
 -- 210, height 27, 40 px apart (y 310 and 350); this row sits the same distance above Save
@@ -80,7 +81,7 @@ local DELETE_BUTTON = { x = 194, y = 71, width = 29, height = 21 }
 local RESTORE_BUTTON = { x = 226, y = 70, width = 29, height = 22 }
 -- Under the dialog's frame, right-aligned with the file list.
 local OPEN_FOLDER_BUTTON = { x = 555, y = 408, width = 140, height = 27 }
-local LABEL_OPEN_FOLDER = "Open folder"
+local LABEL_OPEN_FOLDER = LABELS[4]
 
 -- Patterns ---------------------------------------------------------------------------------
 
@@ -92,14 +93,21 @@ local LOAD_MODAL_AOB =
   "68 ? ? ? ? 68 ? ? ? ? 50 68 00 02 00 00 68 8D 01 00 00 68 BC 02 00 00 6A FF 6A FF 6A 09 B9"
 local OFFSET_MODAL_MENU = 1
 
--- The save command (cdecl, 0 = save): sets the pending action, opens the progress bar and
--- jumps into the executor that writes the file. The Save button of the dialog sets the same
--- pending action, so both end in that executor.
+-- Native save command (cdecl, 0 = save). The final store selects the
+-- progress modal in the same current-modal field guarded by the timer.
 local EXECUTE_SAVE_AOB =
-  "8B 44 24 04 F7 D8 1B C0 83 E0 0E 83 C0 20 6A 0E B9 ? ? ? ? A3 ? ? ? ? E8 ? ? ? ? C7"
-local OFFSET_PENDING_ACTION = 22
-local OFFSET_SAVE_EXECUTOR_JUMP = 49
-local SIZE_SAVE_EXECUTOR_HOOK = 6 -- sub esp, 0x3F4
+  "8B 44 24 04 F7 D8 1B C0 83 E0 0E 83 C0 20 6A 0E B9 ? ? ? ? A3 ? ? ? ? E8 ? ? ? ? C7 05 ? ? ? ? 0E 00 00 00"
+local OFFSET_SAVE_MODAL_OPERAND = 33
+-- Successful write epilogue, after the ten bytes observed by Map PNG.
+local WRITE_DONE_AOB = "5F 5E 5D 5B 83 C4 10 C2 04 00 8B FF ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? ? 00 04 04 04 04"
+local SIZE_WRITE_DONE_HOOK = 7
+local READ_DONE_AOB = "89 1D ? ? ? ? C7 05 ? ? ? ? FF FF FF FF 89 15 ? ? ? ? 75 3C A1 ? ? ? ? 83 F8 0F"
+local SIZE_READ_DONE_HOOK = 6
+local NEW_EDITOR_MAP_AOB = "56 50 B9 ? ? ? ? A3 ? ? ? ? E8 ? ? ? ? B9 ? ? ? ? 89 3D ? ? ? ? E8"
+local SIZE_NEW_EDITOR_MAP_HOOK = 7
+local MAP_SAVE_DISPATCH_AOB = "A1 ? ? ? ? 83 F8 11 0F 84 ? ? ? ? 83 F8 2F 0F 84 ? ? ? ? A1"
+local SIZE_MAP_SAVE_DISPATCH = 5
+local savingEditorMap = false
 
 -- Main loop, after the tick loop: mov [msPerTick], eax / mov ecx, gameCore /
 -- call isInGameScreen / test eax, eax / je / mov ecx, ... / call.
@@ -114,13 +122,6 @@ local OFFSET_TIME_GET_TIME_SLOT = 8
 -- GameMode2 is 1 in the map editor.
 local GAME_MODE_2_AOB = "83 3D ? ? ? ? 01 75 0D 6A 04 B9 ? ? ? ? E8 ? ? ? ? C3"
 local OFFSET_GAME_MODE_2 = 2
-
--- Prologue of the in-game key handlers: gameCore (the screen object) and the modal guard,
--- which holds the id of the open dialog and -1 when there is none.
-local IN_GAME_GUARD_AOB =
-  "F7 C1 00 00 00 40 0F 85 ? ? ? ? B9 ? ? ? ? E8 ? ? ? ? 85 C0 0F 84 ? ? ? ? 83 3D ? ? ? ? FF"
-local OFFSET_GAME_CORE = 13
-local OFFSET_MENU_GUARD = 32
 
 local IS_IN_GAME_SCREEN_AOB = "8B 41 0C 83 F8 0C 74 0D 83 F8 0E 74 08 83 F8 10 74 03 33 C0 C3"
 
@@ -151,10 +152,11 @@ local OFFSET_SCREEN_ID = 0x0C -- GameCore.currentScreen
 -- Screens on which the dialogs list maps instead of saved games.
 local SCREEN_SCENARIO_EDITOR = 0x2C -- main menu map editor: Load lists .map
 local SCREEN_MAP_EDITOR = 0x11 -- the editor: Save writes .map
+local SCREEN_MAP_LANDSCAPING = 0x0C
 local SCREEN_SIEGE_EDITOR = 0x2F -- the unused siege editor: .tmp
-local PENDING_ACTION_SAVE = 0x20
 
 local MENU_ITEM_SIZE = 0x50
+local MOST_MENU_ITEMS = 200 -- bound for finding the end marker
 local MENU_ITEM_LAST_ENTRY = 0x66
 local MENU_ITEM_CLICKABLE = 3
 local MENU_ITEM_PER_FRAME = 0
@@ -226,6 +228,7 @@ local LIST_KIND_SAVE_GAME = 3
 -- ResourceManager
 local FILE_NAMES = 0xBC8 -- per file index, without extension
 local PATHS = 0x7AEE0 -- per path type
+local ACTIVE_PATH_TYPE = 0xBC4
 local NAME_SIZE = 0x3E9
 local MAX_FILES = 500
 local PATH_TYPE_SAVE = 1
@@ -283,8 +286,9 @@ local STATE_LAST_TIME = 0x0C
 local STATE_DELTA = 0x10
 local STATE_FOCUSED = 0x14
 local STATE_NAME_LENGTH = 0x18
-local STATE_SKIP_SAVE = 0x1C
-local STATE_SIZE = 0x20
+local STATE_EDITOR_SAVE = 0x1C
+local STATE_EDITOR_ENABLED = 0x20
+local STATE_SIZE = 0x24
 local MAX_FRAME_MS = 1000
 local MS_PER_MINUTE = 60000
 
@@ -292,9 +296,7 @@ local MS_PER_MINUTE = 60000
 
 local function scan(pattern, purpose)
   local found, address = pcall(core.AOBScan, pattern)
-  if not found or address == nil then
-    error("could not find " .. purpose)
-  end
+  assert(found, purpose .. ": not found")
   return address
 end
 
@@ -340,12 +342,12 @@ local function assemble(script, values)
 end
 
 -- A cdecl function with no arguments that runs `callback` in lua (UCP's own trick).
-local function luaFunction(purpose, callback)
+local function luaFunction(purpose, callback, reportEachFailure)
   local pad = core.allocateCode({ 0x90, 0x90, 0x90, 0x90, 0x90, 0xC3 })
   local reported = false
   core.detourCode(function(registers)
     local ok, message = pcall(callback)
-    if not ok and not reported then
+    if not ok and (not reported or reportEachFailure) then
       reported = true
       log(WARNING, string.format("autosave: %s failed: %s", purpose, tostring(message)))
     end
@@ -361,13 +363,26 @@ local function clampMinutes(minutes)
   return minutes
 end
 
-local function integerOption(value, minimum, maximum, default)
-  local number = tonumber(value)
-  if number == nil then
+local function integerOption(value, minimum, maximum, default, name)
+  if value == nil then return default end
+  if type(value) == "table" then value = value.sliderValue end
+  if type(value) ~= "number" then
+    log(ERROR, "Autosave: invalid " .. name .. " type. Using " .. default .. ".")
     return default
   end
-  number = math.tointeger(math.floor(number)) or default
-  return math.max(minimum, math.min(maximum, number))
+  local number = math.tointeger(value)
+  if number == nil or number < minimum or number > maximum then
+    log(WARNING, "Autosave: invalid " .. name .. ". Using " .. default .. ".")
+    return default
+  end
+  return number
+end
+
+local function booleanOption(value, name)
+  if value == nil then return false end
+  if type(value) == "boolean" then return value end
+  log(ERROR, "Autosave: invalid " .. name .. " type. Using off.")
+  return false
 end
 
 local function isValidSaveName(name)
@@ -378,16 +393,9 @@ end
 
 -- Settings ----------------------------------------------------------------------------------
 
-local function loadSettings()
-  local settings = {
-    enabled = DEFAULT_ENABLED,
-    minutes = DEFAULT_MINUTES,
-    name = DEFAULT_SAVE_NAME,
-  }
-  local file = io.open(SETTINGS_FILE, "r")
-  if file == nil then
-    return settings
-  end
+local store = nil -- userdata.interface(), available from afterInit
+
+local function readSettings(settings, file, source)
   for line in file:lines() do
     local key, value = line:match("^%s*([%a_]+)%s*=%s*(.-)%s*$")
     if key == "enabled" then
@@ -401,32 +409,65 @@ local function loadSettings()
       if isValidSaveName(value) then
         settings.name = value
       else
-        log(WARNING, "autosave: ignoring save name '" .. value .. "' in " .. SETTINGS_FILE)
+        log(WARNING, "autosave: ignoring save name '" .. value .. "' in " .. source)
       end
     end
   end
   file:close()
-  return settings
+end
+
+local function saveUserData(name, mode, ...)
+  if store == nil then
+    return
+  end
+  local temporary = name .. ".tmp"
+  local file, message = store:open(temporary, mode)
+  local ok = file ~= nil
+  if ok then
+    ok, message = file:write(...)
+    local closed, closeMessage = file:close()
+    if ok and not closed then
+      ok, message = false, closeMessage
+    end
+  end
+  if ok then
+    ok, message = store:rename(temporary, name)
+  end
+  if not ok then
+    log(WARNING, "autosave: could not write " .. name .. ": " .. tostring(message))
+  end
 end
 
 local function saveSettings(settings)
-  local file, message = io.open(SETTINGS_FILE, "w")
-  if file == nil then
-    log(WARNING, "autosave: could not write " .. SETTINGS_FILE .. ": " .. tostring(message))
+  saveUserData(SETTINGS_FILE, "w",
+    "# Autosave module settings. The in-game Save dialog updates this file.\n",
+    "# name: autosaves are written as <name>_1 .. <name>_5 (letters, digits, space, - _ ( ), at most 30).\n",
+    "enabled = " .. tostring(settings.enabled) .. "\n",
+    "minutes = " .. tostring(settings.minutes) .. "\n",
+    "name = " .. settings.name .. "\n")
+end
+
+---Reads the settings from user data. The first time, they are taken over from the file older
+---versions wrote into the game folder.
+local function loadSettings(settings)
+  store = userdata.interface()
+  local file = store:open(SETTINGS_FILE, "r")
+  if file ~= nil then
+    readSettings(settings, file, SETTINGS_FILE)
     return
   end
-  file:write("# Autosave module settings. The in-game Save dialog updates this file.\n")
-  file:write("# name: autosaves are written as <name>_1 .. <name>_5 (letters, digits, space, - _ ( ), at most 30).\n")
-  file:write("enabled = " .. tostring(settings.enabled) .. "\n")
-  file:write("minutes = " .. tostring(settings.minutes) .. "\n")
-  file:write("name = " .. settings.name .. "\n")
-  file:close()
+  file = io.open(LEGACY_SETTINGS_FILE, "r")
+  if file ~= nil then
+    readSettings(settings, file, LEGACY_SETTINGS_FILE)
+    saveSettings(settings)
+  end
 end
 
 -- Setup -------------------------------------------------------------------------------------
 
----Finds a dialog's item table from its modal constructor, checks it has `count` items, and
----returns the table, its static initializer and the menu.
+---Finds a dialog's item table from its modal constructor, checks it has at least the `count`
+---shipped items (other modules may have appended theirs), and returns the table, its item
+---count, its static initializer and the menu.
 local function resolveDialog(modalPattern, count, purpose)
   local dialog = {}
   dialog.menu = core.readInteger(scan(modalPattern, purpose) + OFFSET_MODAL_MENU)
@@ -444,13 +485,13 @@ local function resolveDialog(modalPattern, count, purpose)
     return core.readInteger(dialog.itemTable + index * MENU_ITEM_SIZE + offset)
   end
   local found = 0
-  while found <= count and dialog.item(found, ITEM_TYPE) ~= MENU_ITEM_LAST_ENTRY do
+  while found <= MOST_MENU_ITEMS and dialog.item(found, ITEM_TYPE) ~= MENU_ITEM_LAST_ENTRY do
     found = found + 1
   end
-  if found ~= count then
+  if found < count or found > MOST_MENU_ITEMS then
     error(purpose .. "'s item table is not the one this module knows")
   end
-  dialog.count = count
+  dialog.count = found
   return dialog
 end
 
@@ -553,22 +594,16 @@ local function resolveGame()
   end
 
   game.executeSave = scan(EXECUTE_SAVE_AOB, "the save command")
-  game.pendingAction = core.readInteger(game.executeSave + OFFSET_PENDING_ACTION)
-  expectBytes(game.executeSave + OFFSET_SAVE_EXECUTOR_JUMP, { 0xE9 }, "the save executor")
-  game.saveExecutor = game.executeSave + OFFSET_SAVE_EXECUTOR_JUMP + 5
-    + core.readInteger(game.executeSave + OFFSET_SAVE_EXECUTOR_JUMP + 1)
+  game.menuGuard = core.readInteger(game.executeSave + OFFSET_SAVE_MODAL_OPERAND)
   game.timeGetTimeSlot = core.readInteger(
     scan(TIME_GET_TIME_AOB, "timeGetTime") + OFFSET_TIME_GET_TIME_SLOT)
   game.gameMode2 = core.readInteger(scan(GAME_MODE_2_AOB, "the map editor flag") + OFFSET_GAME_MODE_2)
-  local guardSite = scan(IN_GAME_GUARD_AOB, "the in-game guard")
-  game.gameCore = core.readInteger(guardSite + OFFSET_GAME_CORE)
-  game.menuGuard = core.readInteger(guardSite + OFFSET_MENU_GUARD)
   game.isInGameScreen = scan(IS_IN_GAME_SCREEN_AOB, "isInGameScreen")
 
   game.frameHook = scan(FRAME_HOOK_AOB, "the main loop") + OFFSET_FRAME_HOOK
   expectBytes(game.frameHook, { 0xB9 }, "the main loop")
-  if core.readInteger(game.frameHook + 1) ~= game.gameCore
-    or readCallTarget(game.frameHook, 5, "the main loop") ~= game.isInGameScreen then
+  game.gameCore = core.readInteger(game.frameHook + 1)
+  if readCallTarget(game.frameHook, 5, "the main loop") ~= game.isInGameScreen then
     error("the main loop is not the one this module knows")
   end
 
@@ -624,18 +659,31 @@ local function setItemAction(itemTable, index, action)
   end
 end
 
----Points the dialog's static initializer at `newTable`. Should the menu already have been
----built, it is built again the same way.
-local function installItemTable(dialog, newTable)
-  core.writeCodeInteger(dialog.initSite + 1, newTable)
-  local constructMenu = core.exposeCode(dialog.menuConstructor, 2, 1)
-  local function ensureMenu()
-    if core.readInteger(dialog.menu) == dialog.itemTable then
-      constructMenu(dialog.menu, newTable)
+-- Prepare the live menu update alongside the static table patch.
+local function prepareMenu(dialog, newTable)
+  local construct = core.exposeCode(dialog.menuConstructor, 2, 1)
+  local function update(from, to)
+    if core.readInteger(dialog.menu) == from then construct(dialog.menu, to) end
+  end
+  return function() update(dialog.itemTable, newTable) end,
+    function() update(newTable, dialog.itemTable) end
+end
+
+-- Engine detours and dialog pointers share the same rollback boundary.
+local function installPatches(install)
+  local saved = {}
+  local function patch(address, size, write, ...)
+    saved[#saved + 1] = { address = address, bytes = core.readBytes(address, size) }
+    write(address, ...)
+  end
+  local ok, problem = pcall(install, patch)
+  if not ok then
+    for index = #saved, 1, -1 do
+      local original = saved[index]
+      core.writeCode(original.address, original.bytes)
     end
   end
-  ensureMenu()
-  hooks.registerHookCallback("afterInit", ensureMenu)
+  return ok, problem
 end
 
 -- Enable ------------------------------------------------------------------------------------
@@ -660,9 +708,7 @@ local function enable(settings, options)
   local state = core.allocate(STATE_SIZE, true)
   core.writeInteger(state + STATE_ENABLED, settings.enabled and 1 or 0)
   core.writeInteger(state + STATE_INTERVAL, settings.minutes * MS_PER_MINUTE)
-  local newestAutosave = settings.name .. "_1"
-  core.writeInteger(state + STATE_NAME_LENGTH, #newestAutosave)
-  local saveName = allocateCString(newestAutosave, MAX_SAVE_NAME_LENGTH + 1)
+  local saveName = allocateCString("", MAX_MAP_NAME_LENGTH + #AUTOSAVE_MAP_SUFFIX + 1)
 
   local labelEnabled = allocateCString(LABEL_ENABLED)
   local labelDisabled = allocateCString(LABEL_DISABLED)
@@ -682,13 +728,17 @@ local function enable(settings, options)
   -- Game files --------------------------------------------------------------------------------
 
   ---The full path the game uses for `fileName` ("x.sav" / "x.map").
+  local function currentPath(pathType)
+    return core.readString(game.resourceManager + PATHS + pathType * NAME_SIZE)
+  end
+
   local function gamePath(pathType, fileName)
     if #fileName >= NAME_SIZE then
       return nil
     end
     writeCString(pathName, fileName)
     setPath(game.resourceManager, pathType, pathName)
-    return core.readString(game.resourceManager + PATHS + pathType * NAME_SIZE)
+    return currentPath(pathType)
   end
 
   local function saveDirectory()
@@ -866,27 +916,12 @@ local function enable(settings, options)
       log(WARNING, "autosave: the selected file was not found: " .. tostring(path))
       return
     end
-    local now = os.time()
-    local directories = listDirectories(context)
-    local result, detail
-    if options.deleteAfterDays == 0 then
-      result, detail = files.remove(path, now, directories)
-    else
-      local staged, message = files.stage(path, now, directories)
-      if staged ~= nil then
-        result, detail = "staged", staged
-      else
-        detail = message
-      end
-    end
-    if result == "deleted" then
-      log(INFO, "autosave: deleted " .. path)
-    elseif result == "staged" then
-      log(INFO, string.format("autosave: moved %s to %s", path, detail))
-    else
-      log(WARNING, string.format("autosave: could not delete %s: %s", path, tostring(detail)))
+    local staged, message = files.stage(path, os.time(), listDirectories(context))
+    if staged == nil then
+      log(WARNING, string.format("autosave: could not delete %s: %s", path, tostring(message)))
       return
     end
+    log(INFO, string.format("autosave: moved %s to %s", path, staged))
     refreshDialog(context)
   end
 
@@ -927,132 +962,219 @@ local function enable(settings, options)
 
   -- Autosave versions -------------------------------------------------------------------------
 
-  ---Before an autosave: <name>_1 .. <name>_(N-1) move up one number and whatever would end up
-  ---past N (or is left over from a larger setting) is deleted for good.
-  local function rotateAutosaves()
-    local directory = saveDirectory()
-    local function autosavePath(number)
+  local editorMap, pendingEditorCopy
+  local editorCopies = {}
+  -- Map paths are in the game's ANSI encoding and file stamps are binary.
+  local copyRecord = "<s2s2s1"
+  -- A stored copy counts only as an autosave copy beside its own source map.
+  local function isCopyOf(path, source)
+    local folder = function(p) return (p:match("^(.*)[/\\]") or ""):lower() end
+    return folder(path) == folder(source)
+      and files.nameOf(path):lower():sub(-#AUTOSAVE_MAP_SUFFIX - 4) == AUTOSAVE_MAP_SUFFIX .. ".map"
+  end
+  local function readEditorCopies()
+    local file = store:open(EDITOR_COPIES_FILE, "rb")
+    if not file then return {} end
+    local data, message = file:read("a")
+    file:close()
+    assert(data, message)
+    local copies, offset = {}, 1
+    while offset <= #data do
+      local source, path, stamp
+      source, path, stamp, offset = string.unpack(copyRecord, data, offset)
+      if isCopyOf(path, source) then
+        copies[source] = { path = path, stamp = stamp }
+      end
+    end
+    return copies
+  end
+
+  local function saveEditorCopies()
+    local records = {}
+    for source, copy in pairs(editorCopies) do
+      records[#records + 1] = string.pack(copyRecord, source, copy.path, copy.stamp)
+    end
+    saveUserData(EDITOR_COPIES_FILE, "wb", table.concat(records))
+  end
+
+  local function activeMapPath()
+    if core.readInteger(game.resourceManager + ACTIVE_PATH_TYPE) == PATH_TYPE_MAP then
+      return currentPath(PATH_TYPE_MAP)
+    end
+  end
+
+  local function savedEditorMap()
+    if not editorMap or not files.exists(editorMap) then return nil end
+    local name = files.nameOf(editorMap):match("^(.+)%.[mM][aA][pP]$")
+    if not name or #name > MAX_MAP_NAME_LENGTH
+      or name:lower():sub(-#AUTOSAVE_MAP_SUFFIX) == AUTOSAVE_MAP_SUFFIX then return nil end
+    return name
+  end
+
+  local function onSave()
+    if core.readInteger(game.gameMode2) ~= MAP_EDITOR_MODE then
+      return
+    end
+    local path = activeMapPath()
+    if not path then return end
+    local key = path:lower()
+    if savingEditorMap then
+      if key == pendingEditorCopy:lower() then
+        local stamp = files.editorCopyStamp(path)
+        editorCopies[editorMap:lower()] = stamp and { path = path, stamp = stamp } or nil
+        saveEditorCopies()
+      end
+      return
+    end
+    local name = files.nameOf(path):match("^(.+)%.[mM][aA][pP]$")
+    if not name then return end
+    editorMap = path
+    core.writeInteger(state + STATE_ELAPSED, 0)
+    if name:lower():sub(-#AUTOSAVE_MAP_SUFFIX) == AUTOSAVE_MAP_SUFFIX then
+      local changed = false
+      for source, copy in pairs(editorCopies) do
+        if key == copy.path:lower() then
+          editorCopies[source] = nil
+          changed = true
+        end
+      end
+      if changed then saveEditorCopies() end
+      return
+    end
+    local copy = editorCopies[key]
+    if not copy then return end
+    local stamp = files.editorCopyStamp(copy.path)
+    if stamp == copy.stamp then
+      local deleted, message = files.delete(copy.path)
+      if deleted then
+        editorCopies[key] = nil
+        saveEditorCopies()
+        log(INFO, "autosave: " .. name .. " was saved, deleted " .. copy.path)
+      else
+        log(WARNING, string.format("autosave: could not delete %s: %s", copy.path, tostring(message)))
+      end
+    elseif stamp ~= nil then
+      editorCopies[key] = nil
+      saveEditorCopies()
+    end
+  end
+
+  local editorWriteDone, editorReadDone, newEditorMap, mapSaveDispatch
+  if options.editorMaps then
+    local ok, reason = pcall(function()
+      expectBytes(game.setPath + 0x22, { 0x89, 0xB3, 0xC4, 0x0B, 0, 0 },
+        "the active resource type")
+      editorReadDone = scan(READ_DONE_AOB, "map load completion")
+      newEditorMap = scan(NEW_EDITOR_MAP_AOB, "new map creation")
+      mapSaveDispatch = scan(MAP_SAVE_DISPATCH_AOB, "map save dispatch")
+      assert(core.readInteger(mapSaveDispatch + 1) == game.gameCore + OFFSET_SCREEN_ID,
+        "map save dispatch has an unexpected screen field")
+      editorWriteDone = scan(WRITE_DONE_AOB, "map save completion")
+    end)
+    if not ok then
+      log(ERROR, "Map editor autosave is off.")
+      log(WARNING, tostring(reason))
+    end
+  end
+
+  local pending, sequence = nil, 0
+  local recorderWarning = false
+
+  local function beginAutosave()
+    core.writeInteger(state + STATE_NAME_LENGTH, 0)
+    if pending then return end
+    local recorder = modules.recorder
+    if recorder then
+      if recorder.inputStateVersion ~= 1 or type(recorder.getInputState) ~= "function" then
+        if not recorderWarning then
+          log(ERROR, "Autosave is off while Recorder cannot report its activity.")
+          recorderWarning = true
+        end
+        return
+      end
+      local activity = recorder:getInputState()
+      if not activity or activity.version ~= 1 or activity.blocked ~= false
+          or activity.mode ~= "none" then return end
+    end
+
+    if core.readInteger(game.gameMode2) == MAP_EDITOR_MODE then
+      local name = editorWriteDone and savedEditorMap()
+      if name then
+        local copy = name .. AUTOSAVE_MAP_SUFFIX
+        -- The map path builder prefers existing files in the game directory.
+        local activeType = game.resourceManager + ACTIVE_PATH_TYPE
+        local previousType = core.readInteger(activeType)
+        local previousPath = currentPath(PATH_TYPE_MAP)
+        local target = gamePath(PATH_TYPE_MAP, copy .. ".map")
+        writeCString(game.resourceManager + PATHS + PATH_TYPE_MAP * NAME_SIZE, previousPath)
+        core.writeInteger(activeType, previousType)
+        if not target or target == "" then return end
+        local stamp = files.editorCopyStamp(target)
+        local owned = editorCopies[editorMap:lower()]
+        if stamp ~= false and not (owned and target:lower() == owned.path:lower()
+            and stamp == owned.stamp) then
+          return
+        end
+        writeCString(saveName, copy)
+        pendingEditorCopy = target
+        savingEditorMap = true
+        core.writeInteger(state + STATE_EDITOR_SAVE, 1)
+        core.writeInteger(state + STATE_NAME_LENGTH, #copy)
+      end
+      return
+    end
+
+    local process = files.processId()
+    for _ = 1, 32 do
+      sequence = (sequence + 1) & 0xFFFF
+      local name = ("%s-tmp-%08x-%04x"):format(settings.name:sub(1, 14), process, sequence)
+      local path = gamePath(PATH_TYPE_SAVE, name .. ".sav")
+      if path and not files.exists(path) then
+        pending = path
+        writeCString(saveName, name)
+        core.writeInteger(state + STATE_NAME_LENGTH, #name)
+        return
+      end
+    end
+    error("could not choose an unused temporary save name")
+  end
+
+  local function finishAutosave()
+    if savingEditorMap then
+      savingEditorMap = false
+      pendingEditorCopy = nil
+      core.writeInteger(state + STATE_EDITOR_SAVE, 0)
+      return
+    end
+    local path = pending
+    pending = nil
+    if not files.validateSave(path, rotation.complete) then
+      error("the native write did not produce a complete " .. path)
+    end
+    local directory = files.directoryOf(path)
+    local function slot(number)
       return string.format("%s%s_%d.sav", directory, settings.name, number)
     end
-    local now = os.time()
-    for number = MAX_VERSIONS, options.versions, -1 do
-      local path = autosavePath(number)
-      if files.exists(path) then
-        local result, detail = files.remove(path, now)
-        if result == "staged" then
-          log(WARNING, string.format("autosave: could not delete %s, moved it to %s", path, detail))
-        elseif result == nil then
-          log(WARNING, string.format("autosave: could not delete %s: %s", path, tostring(detail)))
-        end
-      end
+    local saved, retained = files.withRotationLock(directory .. settings.name .. ".ucp-autosave.lock", function()
+      return rotation.publish(files, path, slot, options.versions, MAX_VERSIONS)
+    end)
+    if not saved then
+      error("rotation failed: " .. retained .. ". New save kept at " .. path)
     end
-    for number = options.versions - 1, 1, -1 do
-      local path = autosavePath(number)
-      if files.exists(path) then
-        local moved, message = files.rename(path, autosavePath(number + 1))
-        if not moved then
-          log(WARNING, string.format("autosave: could not rename %s: %s", path, tostring(message)))
-        end
-      end
+    for _, backup in ipairs(retained) do
+      log(WARNING, "autosave: could not remove old recovery file " .. backup)
     end
   end
 
-  -- Maps in the editor ------------------------------------------------------------------------
-
-  ---The name the editor's Save dialog holds, which is the current map's name once it has been
-  ---saved or loaded. nil when there is none, or when it cannot be part of a file name.
-  local function editorMapName()
-    local length = core.readInteger(slotField(TEXT_LENGTH, FILE_NAME_SLOT))
-    if length <= 0 or length > MAX_MAP_NAME_LENGTH then
-      return nil
-    end
-    local name = core.readString(textHandler + TEXT_STRINGS + FILE_NAME_SLOT * TEXT_SLOT_SIZE, length)
-    name = name:match("^%s*(.-)%s*$")
-    if name == "" or name:find('[\\/:%*%?"<>|]') then
-      return nil
-    end
-    return name
-  end
-
-  ---"My map" -> "My map_autosave", shortened so the name still fits the dialog.
-  local function autosaveMapName(name)
-    local keep = MAX_MAP_NAME_LENGTH - #AUTOSAVE_MAP_SUFFIX
-    if #name > keep then
-      name = name:sub(1, keep):match("^(.-)%s*$")
-    end
-    return name .. AUTOSAVE_MAP_SUFFIX
-  end
-
-  local function mapPath(name)
-    return gamePath(PATH_TYPE_MAP, name .. ".map")
-  end
-
-  ---The map the editor is working on, as long as it has been saved or loaded before, and is
-  ---not itself an autosave copy.
-  local function savedEditorMap()
-    local name = editorMapName()
-    if name == nil or name:sub(-#AUTOSAVE_MAP_SUFFIX) == AUTOSAVE_MAP_SUFFIX then
-      return nil
-    end
-    if not files.exists(mapPath(name)) then
-      return nil -- a new map that has never been saved
-    end
-    return name
-  end
-
-  ---Called by the save executor, i.e. after every save the game performs. A map saved by hand
-  ---makes its autosave copy pointless, so that copy goes.
-  local savingAutosave = false
-  local function onSave()
-    if savingAutosave or core.readInteger(game.pendingAction) ~= PENDING_ACTION_SAVE
-      or core.readInteger(game.gameMode2) ~= MAP_EDITOR_MODE then
-      return
-    end
-    local name = editorMapName()
-    if name == nil or name:sub(-#AUTOSAVE_MAP_SUFFIX) == AUTOSAVE_MAP_SUFFIX then
-      return
-    end
-    local copy = mapPath(autosaveMapName(name))
-    if files.exists(copy) then
-      local deleted, message = files.delete(copy)
-      if deleted then
-        log(INFO, "autosave: " .. name .. " was saved, deleted " .. copy)
-      else
-        log(WARNING, string.format("autosave: could not delete %s: %s", copy, tostring(message)))
-      end
-    end
-  end
-
-  ---Runs just before each autosave: picks the name the game is to save under and makes room
-  ---for it, or calls the autosave off.
-  local function prepareAutosave()
-    local name
-    if core.readInteger(game.gameMode2) == MAP_EDITOR_MODE then
-      local map = options.editorMaps and savedEditorMap() or nil
-      if map ~= nil then
-        name = autosaveMapName(map)
-      end
-    else
-      rotateAutosaves()
-      name = settings.name .. "_1"
-    end
-    if name == nil then
-      core.writeInteger(state + STATE_SKIP_SAVE, 1)
-      savingAutosave = false
-      return
-    end
-    writeCString(saveName, name)
-    core.writeInteger(state + STATE_NAME_LENGTH, #name)
-    core.writeInteger(state + STATE_SKIP_SAVE, 0)
-  end
-
-  ---At start-up: remove staged files older than the configured number of days.
+  ---At start-up: remove staged files older than the configured number of days (0 keeps them).
   local function purgeStagedFiles()
-    local directories = { saveDirectory() }
-    for _, directory in ipairs(mapDirectories()) do
-      table.insert(directories, directory)
+    if options.deleteAfterDays == 0 then
+      return
     end
-    local removed, kept = files.purgeStaged(directories, options.deleteAfterDays, os.time())
+    local now = os.time()
+    local removed, kept = files.purgeStaged({ saveDirectory() }, ".sav", options.deleteAfterDays, now)
+    local mapsRemoved, mapsKept = files.purgeStaged(mapDirectories(), ".map", options.deleteAfterDays, now)
+    removed, kept = removed + mapsRemoved, kept + mapsKept
     if removed > 0 or kept > 0 then
       log(INFO, string.format("autosave: permanently deleted %d staged file(s), %d could not be deleted.",
         removed, kept))
@@ -1147,23 +1269,18 @@ local function enable(settings, options)
     snapshot = core.allocate(24, true),
     nameBackup = core.allocate(TEXT_SLOT_SIZE, true),
     releaseFocus = luaFunction("handing back the text focus", releaseFocus),
-    prepareAutosave = luaFunction("preparing the autosave", function()
-      core.writeInteger(state + STATE_SKIP_SAVE, 1) -- anything unexpected means no save
-      savingAutosave = true -- until finishAutosave, so our own save is not taken for a manual one
-      prepareAutosave()
-    end),
-    finishAutosave = luaFunction("finishing the autosave", function()
-      savingAutosave = false
-    end),
-    stateSkipSave = state + STATE_SKIP_SAVE,
+    beginAutosave = luaFunction("preparing the native write", beginAutosave, true),
+    finishAutosave = luaFunction("checking and rotating saves", finishAutosave, true),
     saveModalId = SAVE_MODAL_ID,
     loadModalId = LOAD_MODAL_ID,
     mapEditorMode = MAP_EDITOR_MODE,
+    stateEditorEnabled = state + STATE_EDITOR_ENABLED,
+    stateEditorSave = state + STATE_EDITOR_SAVE,
     scenarioMode = SCENARIO_MODE,
     skirmishMode = SKIRMISH_MODE,
     scenarioEditorScreen = SCREEN_SCENARIO_EDITOR,
     mapEditorScreen = SCREEN_MAP_EDITOR,
-    editorPropertiesScreen = SCREEN_MAP_EDITOR,
+    mapLandscapingScreen = SCREEN_MAP_LANDSCAPING,
     siegeEditorScreen = SCREEN_SIEGE_EDITOR,
     maxFrameMs = MAX_FRAME_MS,
     textIndex = TEXT_INDEX,
@@ -1179,6 +1296,17 @@ local function enable(settings, options)
 
   values.autosaveRoutine = assemble(templates.autosaveRoutine, values)
   local frameHook = assemble(templates.frameHook, values)
+  local editorDispatch
+  if editorWriteDone then
+    local prepared, problem = pcall(function()
+      values.resumeMapSaveDispatch = mapSaveDispatch + SIZE_MAP_SAVE_DISPATCH
+      editorDispatch = assemble(templates.mapSaveDispatch, values)
+    end)
+    if not prepared then
+      editorWriteDone = nil
+      log(ERROR, "Map editor autosave is off: " .. tostring(problem))
+    end
+  end
   local fileButtonRender = assemble(templates.fileButtonRender, values)
 
   local function wrapAction(original, template)
@@ -1229,51 +1357,135 @@ local function enable(settings, options)
 
   -- Patch -----------------------------------------------------------------------------------
 
-  installItemTable(game.save, saveTable)
-  installItemTable(game.load, loadTable)
-
-  hooks.registerHookCallback("afterInit", function()
-    local ok, message = pcall(purgeStagedFiles)
-    if not ok then
-      log(WARNING, "autosave: cleaning up staged files failed: " .. tostring(message))
-    end
+  local updateSave, restoreSave = prepareMenu(game.save, saveTable)
+  local updateLoad, restoreLoad = prepareMenu(game.load, loadTable)
+  local installed, installProblem = installPatches(function(patch)
+    patch(game.frameHook, SIZE_FRAME_HOOK, core.writeCode, {
+      0xE9, core.itob(core.getRelativeAddress(game.frameHook, frameHook, -5)),
+    })
+    patch(game.save.initSite + 1, 4, core.writeCodeInteger, saveTable)
+    patch(game.load.initSite + 1, 4, core.writeCodeInteger, loadTable)
+    updateSave()
+    updateLoad()
   end)
-
-  core.detourCode(function(registers)
-    local ok, message = pcall(onSave)
-    if not ok then
-      log(WARNING, "autosave: handling a manual save failed: " .. tostring(message))
+  if not installed then
+    restoreLoad()
+    restoreSave()
+    error(installProblem, 0)
+  end
+  if editorWriteDone then
+    local active, problem = installPatches(function(patch)
+      patch(mapSaveDispatch, SIZE_MAP_SAVE_DISPATCH, core.writeCode, {
+        0xE9, core.itob(core.getRelativeAddress(mapSaveDispatch, editorDispatch, -SIZE_MAP_SAVE_DISPATCH)),
+      })
+      patch(editorReadDone, SIZE_READ_DONE_HOOK, function(address)
+        core.detourCode(function(registers)
+          editorMap = activeMapPath()
+          core.writeInteger(state + STATE_ELAPSED, 0)
+          return registers
+        end, address, SIZE_READ_DONE_HOOK)
+      end)
+      patch(newEditorMap, SIZE_NEW_EDITOR_MAP_HOOK, function(address)
+        core.detourCode(function(registers)
+          editorMap = nil
+          core.writeInteger(state + STATE_ELAPSED, 0)
+          return registers
+        end, address, SIZE_NEW_EDITOR_MAP_HOOK)
+      end)
+      patch(editorWriteDone, SIZE_WRITE_DONE_HOOK, function(address)
+        core.detourCode(function(registers)
+          local ok, message = pcall(onSave)
+          if not ok then log(WARNING, "could not clean up editor autosave: " .. tostring(message)) end
+          return registers
+        end, address, SIZE_WRITE_DONE_HOOK)
+      end)
+      core.writeInteger(state + STATE_EDITOR_ENABLED, 1)
+    end)
+    if not active then
+      editorWriteDone = nil
+      log(ERROR, "Map editor autosave is off: " .. tostring(problem))
     end
-    return registers
-  end, game.saveExecutor, SIZE_SAVE_EXECUTOR_HOOK)
+  end
 
-  core.writeCode(game.frameHook, {
-    0xE9, core.itob(core.getRelativeAddress(game.frameHook, frameHook, -5)),
-  })
-
+  if editorWriteDone and store then
+    local loaded, copies = pcall(readEditorCopies)
+    if loaded then
+      editorCopies = copies
+    else
+      log(WARNING, "autosave: editor copy records not loaded: " .. tostring(copies))
+    end
+  end
   log(INFO, string.format(
-    "autosave: %s, every %d min to '%s_1.sav' .. '_%d', editor maps %s, deleted files kept %d day(s).",
+    "autosave: %s, every %d min to '%s_1.sav' .. '_%d', deleted files purged after %d day(s) (0 = never).",
     settings.enabled and "on" or "off", settings.minutes, settings.name, options.versions,
-    options.editorMaps and "on" or "off", options.deleteAfterDays))
+    options.deleteAfterDays))
+
+  local localized, localeProblem = pcall(function()
+    local owner = modules.textResourceModifier
+    local texts = require("messages")[owner:GetLanguage():lower()] or LABELS
+    local encoded = {}
+    for index, text in ipairs(texts) do
+      encoded[index] = owner:TransformText(text)
+      assert(not encoded[index]:match("^ERROR:"), "text encoding unavailable")
+    end
+    labelEnabled = allocateCString(encoded[1])
+    labelDisabled = allocateCString(encoded[2])
+    MINUTES_SUFFIX = encoded[3]
+    labelOpenFolder = allocateCString(encoded[4])
+  end)
+  if not localized then
+    log(WARNING, "autosave: dialog text not localized: " .. tostring(localeProblem))
+  end
+  local purged, purgeProblem = pcall(purgeStagedFiles)
+  if not purged then
+    log(WARNING, "autosave: cleaning up staged files failed: " .. tostring(purgeProblem))
+  end
 end
+
+local startup
+-- Userdata opens in afterInit. Extend the dialogs before other modules' enable-time
+-- callbacks rebind their controls to the final item tables.
+hooks.registerHookCallback("afterInit", function()
+  if startup then startup() end
+end)
 
 return {
 
   enable = function(self, config)
+    if config ~= nil and type(config) ~= "table" then
+      log(ERROR, "Autosave: invalid settings type. Using defaults.")
+      return
+    end
     config = config or {}
     local options = {
-      versions = integerOption(config.versions, 1, MAX_VERSIONS, DEFAULT_VERSIONS),
+      versions = integerOption(config.versions, 1, MAX_VERSIONS, DEFAULT_VERSIONS, "save count"),
       deleteAfterDays = integerOption(config.delete_after_days, 0, MAX_DELETE_AFTER_DAYS,
-        DEFAULT_DELETE_AFTER_DAYS),
-      editorMaps = config.editor_maps ~= false and config.editor_maps ~= 0,
+        DEFAULT_DELETE_AFTER_DAYS, "retention days"),
+      editorMaps = booleanOption(config.editor_maps, "editor_maps"),
     }
-    local settings = loadSettings()
-    local ok, message = pcall(enable, settings, options)
-    if not ok then
-      log(WARNING, "autosave: not active: " .. tostring(message))
+    local settings = {
+      enabled = booleanOption(config.enabled, "enabled"),
+      minutes = DEFAULT_MINUTES,
+      name = DEFAULT_SAVE_NAME,
+    }
+    local dialogs = booleanOption(config.dialog_controls, "dialog_controls")
+    local requested = settings.enabled or options.editorMaps or dialogs or options.deleteAfterDays > 0
+    startup = function()
+      startup = nil
+      local loaded, loadProblem = pcall(loadSettings, settings)
+      if not loaded then
+        log(WARNING, "autosave: settings not loaded: " .. tostring(loadProblem))
+      end
+      if not requested and not settings.enabled then return end
+      local ok, message = pcall(enable, settings, options)
+      if not ok then
+        log(ERROR, "Autosave is off. The game save and load code could not be installed: " .. tostring(message))
+      end
     end
   end,
 
   disable = function(self, config) end,
+
+  isSavingEditorMap = function() return savingEditorMap end,
 
 }

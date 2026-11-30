@@ -1,0 +1,14 @@
+autosave_group: Otomatik kayıtlar
+editor_maps: Adlandırılmış düzenleyici haritalarını otomatik kaydet
+editor_maps_tooltip: Ad vermek için haritayı bir kez kaydedin. Asıl haritayı tekrar kaydedene kadar yanında bir kurtarma kopyası tutulur.
+delete_after_days: Atılan dosyaları saklama süresi (gün)
+delete_after_days_tooltip: Atılan dosyalar bu gün sayısından sonra silinir. Geri yükleyene veya kaldırana kadar saklamak için 0 seçin.
+delete_group: Silinen kayıtlar ve haritalar
+enabled: İlk kurulumda otomatik kaydetme açık olsun
+qol: Kullanım kolaylığı
+versions: Saklanacak oyun otomatik kayıtları
+tags.interface: Arayüz
+tags.tools: Araçlar
+versions_help: Tek oyunculu oyunda Kaydet penceresini açarak otomatik kaydetmeyi açıp kapatabilir ve dakika aralığını ayarlayabilirsiniz.
+dialog_controls: Kaydetme ve yükleme penceresi denetimlerini etkinleştir
+cat_saves_lobby: Kayıtlar ve lobi

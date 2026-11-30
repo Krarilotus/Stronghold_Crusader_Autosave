@@ -1,7 +1,18 @@
 name: autosave
 display-name: Autosave
 type: module
-version: 1.0.0
-author: Monsterfish
+version: 1.0.4
+author: Monsterfish & Krarilotus
 meta:
   version: 1.0.0
+game:
+- SHC==1.41
+- SHCE==1.41
+dependencies:
+  framework: ^3.0.8
+  frontend: '>=1.0.2'
+  textResourceModifier: ^0.3.0
+  cffi: ^1.0.0
+tags:
+- interface
+- tools
