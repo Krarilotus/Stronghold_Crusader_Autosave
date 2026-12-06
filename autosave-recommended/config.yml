@@ -1,0 +1,16 @@
+meta:
+  version: 1.0.0
+config-sparse:
+  modules:
+    autosave:
+      config:
+        enabled:
+          contents:
+            suggested-value: true
+        versions:
+          contents:
+            suggested-value: 5
+        dialog_controls:
+          contents:
+            suggested-value: true
+  plugins: {}

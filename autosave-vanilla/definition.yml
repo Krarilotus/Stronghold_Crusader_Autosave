@@ -1,0 +1,20 @@
+name: autosave-vanilla
+display-name: Autosave Vanilla
+author: Monsterfish & Krarilotus
+version: 1.0.0
+type: plugin
+game:
+- SHC==1.41
+- SHCE==1.41
+family:
+- name: autosave
+  root: true
+  members:
+  - autosave-recommended
+  default: autosave-recommended
+meta:
+  version: 1.0.0
+dependencies:
+  framework: ^3.0.8
+  frontend: '>=1.0.17 <2.0.0'
+  autosave: ^1.0.4
