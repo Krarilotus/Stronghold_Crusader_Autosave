@@ -36,8 +36,8 @@ switched off in the UCP3 GUI.
 
 ## Installing
 
-Copy this folder into `<game>\ucp\modules\` as `autosave-<version>` (the folder name must carry
-the version from `definition.yml`), then enable **Autosave** in the UCP3 GUI.
+Copy the `module` folder into `<game>\ucp\modules\` as `autosave-<version>` (the folder name must
+carry the version from `module/definition.yml`), then enable **Autosave** in the UCP3 GUI.
 
 ## Settings
 
@@ -57,6 +57,13 @@ minutes = 5
 name = Autosave
 ```
 
+## Vanilla and Recommended
+
+Every option of the module is off by default, so the module alone plays like the original
+game. Two plugins in this repository form the Autosave family in the launcher:
+`autosave-recommended` (offered first) switches on timed autosaving and the Save and Load dialog
+controls with five rotating saves, `autosave-vanilla` keeps everything off.
+
 ## How it works
 
 Everything is located by pattern scan and works in both exes; no addresses are hardcoded.
@@ -75,7 +82,7 @@ Everything is located by pattern scan and works in both exes; no addresses are h
 * File work goes through Windows' ANSI functions (UCP's `io.open` cannot open absolute paths), so
   names with umlauts survive.
 
-See the comments at the top of `init.lua`, `files.lua` and `templates.lua`.
+See the comments at the top of `module/init.lua`, `module/files.lua` and `module/templates.lua`.
 
 ## Licence
 
