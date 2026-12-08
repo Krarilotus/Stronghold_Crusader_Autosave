@@ -1,7 +1,7 @@
 name: autosave-recommended
 display-name: Autosave Recommended
 author: Monsterfish & Krarilotus
-version: 1.0.0
+version: 1.0.4
 type: plugin
 game:
 - SHC==1.41
